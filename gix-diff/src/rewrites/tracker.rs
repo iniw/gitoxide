@@ -437,6 +437,9 @@ impl<T: Change> Tracker<T> {
             return Ok(std::ops::ControlFlow::Continue(()));
         }
 
+        // Keep up to 4 MiB of line buckets for the sources compared to multiple destinations.
+        let mut source_line_buckets = (!needs_exact_match(percentage) && source_candidates.len() <= 4096)
+            .then(|| vec![None; source_candidates.len()]);
         while let Some((mut dest_idx, dest)) = self.items[dest_ofs..].iter().enumerate().find_map(|(idx, item)| {
             (!item.emitted
                 && matches!(item.change.kind(), ChangeKind::Addition)
@@ -470,6 +473,7 @@ impl<T: Change> Tracker<T> {
                 diff_cache,
                 &self.path_backing,
                 &mut num_checks,
+                source_line_buckets.as_deref_mut(),
             )?
             .map(|(src_idx, src, diff)| {
                 let (id, entry_mode) = src.change.id_and_entry_mode();
@@ -714,6 +718,7 @@ fn find_match<'a, T: Change>(
     diff_cache: &mut crate::blob::Platform,
     path_backing: &[u8],
     num_checks: &mut usize,
+    mut source_line_buckets: Option<&mut [Option<Box<diff::LineBuckets>>]>,
 ) -> Result<Option<SourceTuple<'a, T>>> {
     let (item_id, item_mode) = item.change.id_and_entry_mode();
     // Symlinks and gitlinks only participate in exact-ID matching; neither has meaningful blob similarity here.
@@ -751,10 +756,12 @@ fn find_match<'a, T: Change>(
         // a tie-breaker only.
         let mut best: Option<(usize, &Item<T>, DiffLineStats, bool)> = None;
         let mut line_counts = Vec::new();
-        for (can_idx, src) in source_candidates
+        let mut destination_line_buckets = None;
+        for (candidate_index, (src_idx, src)) in source_candidates
             .iter()
-            .map(|&src_idx| (src_idx, &items[src_idx]))
-            .filter(|(src_idx, src)| *src_idx != item_idx && src.is_source_for_destination_of(kind, item_mode))
+            .map(|&index| (index, &items[index]))
+            .enumerate()
+            .filter(|(_, (index, src))| *index != item_idx && src.is_source_for_destination_of(kind, item_mode))
         {
             if !has_new {
                 diff_cache
@@ -794,6 +801,26 @@ fn find_match<'a, T: Change>(
                     if old_data_len.min(new_data_len) as f32 / max_len < min_similarity {
                         continue;
                     }
+                    // Bucket collisions can only increase the shared bytes, so their overlap can rule out a
+                    // match before interning both inputs.
+                    if old_data_len.min(new_data_len) >= 256
+                        && old_data_len.max(new_data_len) <= u32::MAX as usize
+                        && let Some(source_line_buckets) = source_line_buckets.as_deref_mut()
+                    {
+                        // The platform keeps each source's prepared blob for the duration of the pass.
+                        let source = source_line_buckets[candidate_index]
+                            .get_or_insert_with(|| Box::new(diff::line_buckets(prep.old.intern_source())));
+                        let destination = destination_line_buckets
+                            .get_or_insert_with(|| diff::line_buckets(prep.new.intern_source()));
+                        let shared_bytes: u32 = source
+                            .iter()
+                            .zip(destination.iter())
+                            .map(|(&old, &new)| old.min(new))
+                            .sum();
+                        if shared_bytes as f32 / max_len < min_similarity {
+                            continue;
+                        }
+                    }
                     let tokens = crate::blob::InternedInput::new(prep.old.intern_source(), prep.new.intern_source());
                     if diff::shared_line_bytes(&tokens, &mut line_counts) as f32 / max_len < min_similarity {
                         continue;
@@ -820,7 +847,7 @@ fn find_match<'a, T: Change>(
                                     }
                                 });
                         if is_better {
-                            best = Some((can_idx, src, candidate_diff, has_same_filename));
+                            best = Some((src_idx, src, candidate_diff, has_same_filename));
                         }
                     }
                 }
@@ -838,6 +865,23 @@ fn find_match<'a, T: Change>(
 }
 
 mod diff {
+    use std::hash::{DefaultHasher, Hasher};
+
+    pub type LineBuckets = [u32; 256];
+
+    pub fn line_buckets(source: crate::blob::sources::ByteLines<'_>) -> LineBuckets {
+        use crate::blob::TokenSource as _;
+
+        let mut buckets = [0; 256];
+        for line in source.tokenize() {
+            let mut hasher = DefaultHasher::new();
+            hasher.write(line);
+            let bucket = (hasher.finish() as usize) % buckets.len();
+            buckets[bucket] += line.len() as u32;
+        }
+        buckets
+    }
+
     /// An upper bound on the bytes a line diff can keep, since a kept line must occur on both sides.
     pub fn shared_line_bytes(input: &crate::blob::InternedInput<&[u8]>, counts: &mut Vec<usize>) -> usize {
         counts.clear();
