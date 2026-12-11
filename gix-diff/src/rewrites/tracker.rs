@@ -750,6 +750,7 @@ fn find_match<'a, T: Change>(
         // Like Git's inexact rename matrix, choose by similarity score first and use basename as
         // a tie-breaker only.
         let mut best: Option<(usize, &Item<T>, DiffLineStats, bool)> = None;
+        let mut line_counts = Vec::new();
         for (can_idx, src) in source_candidates
             .iter()
             .map(|&src_idx| (src_idx, &items[src_idx]))
@@ -784,12 +785,22 @@ fn find_match<'a, T: Change>(
             *num_checks += 1;
             match prep.operation {
                 Operation::InternalDiff { algorithm } => {
-                    let tokens = crate::blob::InternedInput::new(prep.old.intern_source(), prep.new.intern_source());
-                    let diff = crate::blob::Diff::compute(algorithm, &tokens);
-                    let removed_bytes = diff::removed_bytes(&diff, &tokens);
                     let old_data_len = prep.old.data.as_slice().unwrap_or_default().len();
                     let new_data_len = prep.new.data.as_slice().unwrap_or_default().len();
-                    let similarity = (old_data_len - removed_bytes) as f32 / old_data_len.max(new_data_len) as f32;
+                    let max_len = old_data_len.max(new_data_len) as f32;
+                    let min_similarity = best.as_ref().map_or(percentage, |(_, _, diff, _)| diff.similarity);
+                    // A matching line contributes equal bytes to each file, including its terminator. Keep candidates
+                    // that can tie the best score because the basename breaks ties.
+                    if old_data_len.min(new_data_len) as f32 / max_len < min_similarity {
+                        continue;
+                    }
+                    let tokens = crate::blob::InternedInput::new(prep.old.intern_source(), prep.new.intern_source());
+                    if diff::shared_line_bytes(&tokens, &mut line_counts) as f32 / max_len < min_similarity {
+                        continue;
+                    }
+                    let diff = crate::blob::Diff::compute(algorithm, &tokens);
+                    let removed_bytes = diff::removed_bytes(&diff, &tokens);
+                    let similarity = (old_data_len - removed_bytes) as f32 / max_len;
                     if similarity >= percentage {
                         let candidate_diff = DiffLineStats {
                             removals: diff.count_removals(),
@@ -827,6 +838,26 @@ fn find_match<'a, T: Change>(
 }
 
 mod diff {
+    /// An upper bound on the bytes a line diff can keep, since a kept line must occur on both sides.
+    pub fn shared_line_bytes(input: &crate::blob::InternedInput<&[u8]>, counts: &mut Vec<usize>) -> usize {
+        counts.clear();
+        counts.resize(input.interner.num_tokens() as usize, 0);
+        for token in &input.before {
+            counts[token.0 as usize] += 1;
+        }
+
+        let mut bytes = 0;
+        for token in &input.after {
+            let count = &mut counts[token.0 as usize];
+            if *count > 0 {
+                *count -= 1;
+                bytes += input.interner[*token].len();
+            }
+        }
+
+        bytes
+    }
+
     pub fn removed_bytes(diff: &crate::blob::Diff, input: &crate::blob::InternedInput<&[u8]>) -> usize {
         diff.hunks()
             .map(|hunk| {
